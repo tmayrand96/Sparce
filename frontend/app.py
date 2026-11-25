@@ -69,6 +69,12 @@ def _collect_quart_reports(uploaded_files, start_date, end_date, df_semaine, df_
 
 
 def _build_topo_24h_markdown(quart_frames) -> str:
+    department_order = {
+        department.casefold(): index
+        for index, department in enumerate(
+            ("4e", "7e", "6e", "8e", "SIC", "CDJ", "URG", "ECG", "ACUR/GDL")
+        )
+    }
     sections_par_quart = []
     for quart in ("JOUR", "SOIR", "NUIT"):
         df_quart = quart_frames.get(quart)
@@ -86,7 +92,13 @@ def _build_topo_24h_markdown(quart_frames) -> str:
                 .sum()
             )
             anomalies = []
-            for departement, df_departement in ecarts.groupby("Département", sort=False):
+            departments = sorted(
+                ecarts.groupby("Département", sort=False),
+                key=lambda group: department_order.get(
+                    "".join(group[0].split()).casefold(), len(department_order)
+                ),
+            )
+            for departement, df_departement in departments:
                 df_departement = df_departement.assign(
                     _ordre=df_departement["Catégorie"].map(
                         lambda categorie: (

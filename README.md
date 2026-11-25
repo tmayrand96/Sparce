@@ -59,6 +59,11 @@ flowchart LR
     C ==> D
     G ==> H
 ```
+
+</details>
+
+Pour régénérer le PNG après une modification du diagramme, exécutez `bash scripts/render-architecture.sh` (Node.js et npm requis).
+
 ---
 
 ## 📋 Procédure Opérationnelle Étape par Étape
