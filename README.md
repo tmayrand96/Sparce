@@ -16,48 +16,53 @@
 Le diagramme ci-dessous illustre le cycle complet de traitement, de la saisie terrain jusqu'à la génération conditionnelle des rapports décisionnels :
 
 ```mermaid
-flowchart TD
-    %% Styles exécutifs (#0073A9 charte Sparce AI)
-    classDef phase fill:#0073A9,stroke:#004d73,stroke-width:2px,color:#ffffff,font-weight:bold;
-    classDef step fill:#f4f9fc,stroke:#0073A9,stroke-width:1.5px,color:#1a1a1a;
-    classDef engine fill:#eef6fa,stroke:#005b87,stroke-width:2px,stroke-dasharray: 5 5,color:#004d73,font-weight:bold;
-    classDef condition fill:#fff8e6,stroke:#d9822b,stroke-width:2px,color:#5c3709,font-weight:bold;
-    classDef output fill:#e6f4ea,stroke:#1e8e3e,stroke-width:2px,color:#0d652d,font-weight:bold;
+%%{init: {'theme': 'base', 'themeVariables': {'background': '#f4f9fd', 'primaryColor': '#ffffff', 'primaryBorderColor': '#0073A9', 'primaryTextColor': '#0f2942', 'lineColor': '#005b87', 'clusterBkg': '#eaf4fc', 'clusterBorder': '#7ab8db', 'fontFamily': 'Arial, sans-serif', 'fontSize': '12px'}, 'flowchart': {'curve': 'basis', 'padding': 20, 'nodeSpacing': 30, 'rankSpacing': 45, 'htmlLabels': true}}}%%
+flowchart LR
+    classDef step fill:#ffffff,stroke:#0073A9,stroke-width:1.5px,color:#0f2942;
+    classDef engine fill:#d8eefb,stroke:#005b87,stroke-width:2px,stroke-dasharray: 5 5,color:#003b5c,font-weight:bold;
+    classDef condition fill:#cbe6f9,stroke:#026aa7,stroke-width:2px,color:#00334e,font-weight:bold;
+    classDef governance fill:#e3effd,stroke:#1e56a0,stroke-width:2px,color:#163172,font-weight:bold;
+    classDef output fill:#e1f5fe,stroke:#0288d1,stroke-width:2px,color:#01579b,font-weight:bold;
+    classDef api fill:#e0f2f1,stroke:#00796b,stroke-width:2px,stroke-dasharray: 5 5,color:#004d40,font-weight:bold;
 
-    subgraph P1 ["Étape 1 : Saisie des données de présence (JOUR, SOIR, NUIT)"]
-        A["Accès aux feuilles d'entrée quotidiennes<br/>(LUNDI, MARDI, MERCREDI, etc.)"]:::step
-        B["Saisie des données de présence<br/>pour chaque quart de travail"]:::step
-        C["Enregistrement normalisé des classeurs :<br/>• JOUR-XX-XX.xlsx<br/>• SOIR-XX-XX.xlsx<br/>• NUIT-XX-XX.xlsx"]:::step
+    subgraph P1 ["1. Saisie et Extraction (SIRH)"]
+        direction TB
+        A["Extraction Virtuo Lourd<br/>(Feuilles quotidiennes)"]:::step
+        B["Saisie des présences<br/>(JOUR / SOIR / NUIT)"]:::step
+        C["Classeurs normalisés :<br/>JOUR-XX-XX.xlsx<br/>SOIR-XX-XX.xlsx<br/>NUIT-XX-XX.xlsx"]:::step
         A --> B --> C
     end
 
-    subgraph P2 ["Étape 2 : Importation et traitement réactif (Configuration du rapport)"]
-        D["Ouverture de l'interface web<br/>Sparce AI — Module GAR"]:::step
-        E["Clic sur « Importer » et chargement<br/>du ou des fichier(s) .xlsx (J-S-N)"]:::step
-        F["Paramétrage via le « Sélecteur de date(s) »<br/>(Période visée)"]:::step
-        G["Paramétrage via le « Sélecteur de quart »<br/>(JOUR / SOIR / NUIT / Tous les quarts)"]:::step
-        H[["⚙️ Calcul automatique et instantané :<br/>Traitement Présences vs Cibles"]]:::engine
-        
-        D --> E --> F --> G --> H
-        F -.->|Mise à jour réactive| H
+    subgraph P2 ["2. Ingestion et Moteur (RAM)"]
+        direction TB
+        D["Importation multi-fichiers<br/>(Workforce Workbook)"]:::step
+        E["Sélection de la période<br/>(Calendrier interactif)"]:::step
+        F["Sélecteur de quart<br/>(J / S / N / Tous)"]:::step
+        G["Moteur déterministe (RAM)<br/>Présences vs Ratios<br/>Zéro persistance"]:::engine
+        D --> E --> F --> G
     end
 
-    subgraph P3 ["Étape 3 : Interrogation, Conseil et Exportation des Livrables"]
-        I["Volet d'analyse / Invite de commande :<br/>Requêtes ciblées (écarts d'effectifs, points de friction)"]:::step
-        J["Clic sur « Generate Personalized Workforce Report »<br/>(Moteur d'optimisation, arbitrage et affectation)"]:::output
-        K{"Valeur choisie dans le<br/>« Sélecteur de quart » ?"}:::condition
-        L["Affichage du rapport spécifique<br/>au quart sélectionné (JOUR, SOIR ou NUIT)"]:::output
-        M["Déverrouillage et visibilité du bouton :<br/>📥 Télécharger « Topo 24h – global »"]:::output
+    subgraph P3 ["3. Gouvernance et Livrables"]
+        direction TB
+        H["Audit Human-in-the-Loop<br/>Validation par l'agent"]:::governance
+        I{"Portée du<br/>quart ?"}:::condition
+        J["Affichage des écarts<br/>Quart unique (J/S/N)"]:::output
+        K["Download Topo 24h<br/>Synthèse globale (.md)"]:::output
+        L["Connect to API (Optionnel)<br/>Clé Azure OpenAI<br/>Rapports et KPIs gestion"]:::api
 
         H --> I
-        H --> J
-        H --> K
-        K -- "Quart unique (Jour / Soir / Nuit)" --> L
-        K -- "« Tous les quarts » sélectionné" --> M
+        I -- "Quart unique" --> J
+        I -- "Tous les quarts" --> K
+        H -. "Extension gouvernée" .-> L
     end
 
     C ==> D
+    G ==> H
 ```
+
+</details>
+
+Pour régénérer le PNG après une modification du diagramme, exécutez `bash scripts/render-architecture.sh` (Node.js et npm requis).
 
 ---
 

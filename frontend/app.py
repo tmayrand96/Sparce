@@ -1,6 +1,6 @@
 
+import base64
 import sys
-from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
@@ -13,8 +13,6 @@ from backend.core.workforce import (
     build_workforce_file_report,
     finalize_all_quarts_report,
     build_workforce_period_report,
-    generate_summary_excel,
-    generate_topo_24h,
     CATEGORY_ORDER,
     TOPO_24H_TITLE,
     get_available_quarts,
@@ -31,6 +29,153 @@ try:
     import streamlit as st
 except ImportError:  # pragma: no cover - defensive fallback for test environments
     st = None
+
+
+def format_delta(val) -> str:
+    """Format a delta for display: surplus gets a '+' prefix."""
+    try:
+        val_int = int(val)
+        return f"+{val_int}" if val_int > 0 else str(val_int)
+    except (ValueError, TypeError):
+        return str(val)
+
+
+def _collect_quart_reports(uploaded_files, start_date, end_date, df_semaine, df_fin_semaine, warn=False):
+    """Build per-file reports for the xlsx files, grouped by the quart found in the file name."""
+    quart_reports = []
+    frames_by_quart = {}
+    for file in uploaded_files:
+        if Path(file.name).suffix.lower() != ".xlsx":
+            continue
+        file_name_upper = file.name.upper()
+        if "JOUR" in file_name_upper:
+            file_quart = "JOUR"
+        elif "SOIR" in file_name_upper:
+            file_quart = "SOIR"
+        elif "NUIT" in file_name_upper:
+            file_quart = "NUIT"
+        else:
+            if warn:
+                st.warning(f"Fichier ignoré (nomenclature non reconnue) : {file.name}")
+            continue
+        file_report = build_workforce_file_report(
+            file, file_quart, start_date, end_date, df_semaine, df_fin_semaine
+        )
+        if not file_report.empty:
+            quart_reports.append(file_report)
+            frames_by_quart.setdefault(file_quart, []).append(file_report)
+    quart_frames = {q: pd.concat(frames, ignore_index=True) for q, frames in frames_by_quart.items()}
+    return quart_reports, quart_frames
+
+
+def _build_topo_24h_markdown(quart_frames) -> str:
+    department_order = {
+        department.casefold(): index
+        for index, department in enumerate(
+            ("4e", "7e", "6e", "8e", "SIC", "CDJ", "URG", "ECG", "ACUR/GDL")
+        )
+    }
+    sections_par_quart = []
+    for quart in ("JOUR", "SOIR", "NUIT"):
+        df_quart = quart_frames.get(quart)
+        if df_quart is None:
+            continue
+        df_quart = df_quart.copy()
+        df_quart["_date"] = pd.to_datetime(df_quart["Date"])
+        df_quart["_date_formatee"] = df_quart["_date"].dt.strftime("%d-%m-%Y")
+        df_quart = df_quart.sort_values("_date")
+        sections_par_date = [f"# QUART DE {quart}"]
+        for date_value, df_date in df_quart.groupby("_date_formatee", sort=False):
+            ecarts = (
+                df_date.loc[df_date["Écart"] != 0, ["Département", "Catégorie", "Écart"]]
+                .groupby(["Département", "Catégorie"], as_index=False, sort=False)["Écart"]
+                .sum()
+            )
+            anomalies = []
+            departments = sorted(
+                ecarts.groupby("Département", sort=False),
+                key=lambda group: department_order.get(
+                    "".join(group[0].split()).casefold(), len(department_order)
+                ),
+            )
+            for departement, df_departement in departments:
+                df_departement = df_departement.assign(
+                    _ordre=df_departement["Catégorie"].map(
+                        lambda categorie: (
+                            CATEGORY_ORDER.index(categorie)
+                            if categorie in CATEGORY_ORDER
+                            else len(CATEGORY_ORDER)
+                        )
+                    )
+                ).sort_values("_ordre")
+                details = ", ".join(
+                    f"{row['Catégorie']}: {format_delta(row['Écart'])}"
+                    for _, row in df_departement.iterrows()
+                )
+                anomalies.append(f"- **{departement}** : ({details})")
+
+            date_section = f"### {date_value}"
+            if anomalies:
+                date_section += "\n" + "\n".join(anomalies)
+            sections_par_date.append(date_section)
+        sections_par_quart.append("\n\n".join(sections_par_date))
+
+    master_md = "\n\n".join([TOPO_24H_TITLE, *sections_par_quart])
+    master_md += (
+        "\n\n---\n"
+        "- Valider s'il y a débordement sur les unités.\n"
+        "- Valider s'il y a un service privé sur les étages.\n"
+        "- Valider s'il y a des équipes volantes à placer."
+    )
+    return master_md
+
+
+def _refresh_topo_24h(slot, uploaded_files, date_selection, quart_selection, enabled=True) -> None:
+    """Compute the Topo 24h as soon as inputs are ready and render its download button.
+
+    Independent from the 'Connect to API' action; the result is
+    cached in session state and recomputed only when files, period or quart change.
+    """
+    if quart_selection != ALL_QUARTS_LABEL or not enabled:
+        return
+
+    xlsx_files = [f for f in uploaded_files if Path(f.name).suffix.lower() == ".xlsx"]
+    ready = bool(xlsx_files) and len(date_selection) == 2
+    signature = (
+        tuple((f.name, f.size) for f in xlsx_files),
+        tuple(date_selection),
+    )
+
+    if not ready:
+        st.session_state["topo_24h_content"] = None
+        st.session_state["topo_24h_signature"] = None
+    elif st.session_state.get("topo_24h_signature") != signature:
+        st.session_state["topo_24h_signature"] = signature
+        st.session_state["topo_24h_content"] = None
+        try:
+            with slot, st.spinner("Génération du Topo 24h en cours..."):
+                df_semaine, df_fin_semaine = load_cibles_reference()
+                _, quart_frames = _collect_quart_reports(
+                    xlsx_files, date_selection[0], date_selection[1], df_semaine, df_fin_semaine
+                )
+                if quart_frames:
+                    st.session_state["topo_24h_content"] = _build_topo_24h_markdown(quart_frames)
+                    st.session_state["topo_24h_file_name"] = "Topo_24h_Global.md"
+        except Exception as exc:
+            with slot:
+                st.error(f"Topo 24h generation failed: {exc}")
+
+    topo_content = st.session_state.get("topo_24h_content")
+    with slot:
+        st.download_button(
+            "Download Topo 24h",
+            data=topo_content or "",
+            file_name=st.session_state.get("topo_24h_file_name", "Topo_24h_Global.md"),
+            mime="text/markdown",
+            key="download_topo_24h",
+            use_container_width=True,
+            disabled=not topo_content,
+        )
 
 
 def detect_document_format(uploaded_file) -> Tuple[str, str]:
@@ -52,12 +197,24 @@ def detect_document_format(uploaded_file) -> Tuple[str, str]:
     return "unknown", "Detected Format: Unsupported Format"
 
 
-def _get_logo_path() -> Optional[Path]:
-    base_dir = Path(__file__).resolve().parent
-    logo_path = base_dir / "assets" / "SPARCE-AI-LOGO.png"
-    if logo_path.exists():
-        return logo_path
-    return None
+def _render_logo() -> None:
+    current_dir = Path(__file__).parent.resolve()
+    logo_path = current_dir / "assets" / "SPARCE-AI-LOGO.png"
+    try:
+        with open(logo_path, "rb") as img_file:
+            img_base64 = base64.b64encode(img_file.read()).decode()
+
+        st.markdown(
+            f'''
+            <div style="text-align: center; margin-bottom: 1rem;">
+                <img src="data:image/png;base64,{img_base64}" width="200" alt="Sparce AI Logo">
+            </div>
+            ''',
+            unsafe_allow_html=True,
+        )
+    except FileNotFoundError:
+        st.error(f"Asset missing at: {logo_path}")
+        st.title("Sparce AI")
 
 
 def _render_custom_css() -> None:
@@ -249,15 +406,14 @@ def main() -> None:
     st.set_page_config(page_title="Sparce AI", page_icon="🚀", layout="wide")
     _render_custom_css()
 
-    logo_path = _get_logo_path()
-
     logo_col_1, logo_col_2, logo_col_3 = st.columns([1, 2, 1])
     with logo_col_2:
-        if logo_path is not None:
-            st.image(str(logo_path), width=280)
-        else:
-            st.title("Sparce AI")
-        st.caption("Workforce planning and replacement activity intelligence")
+        _render_logo()
+        st.markdown(
+            "<div style='text-align: center; color: rgba(49, 51, 63, 0.6); font-size: 0.875rem;'>"
+            "Workforce planning and replacement activity intelligence</div>",
+            unsafe_allow_html=True,
+        )
 
     st.title("Module: Gestion des activités de remplacement")
     st.write("Importez un classeur Excel multi-feuilles pour analyser les besoins et les surplus.")
@@ -406,15 +562,16 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
 
-    use_custom_prompt = st.checkbox("Enable Prompt", value=False)
-    custom_question = ""
-    if use_custom_prompt:
-        custom_question = st.text_area(
-            "Ask a specific question about the workforce data",
-            placeholder="e.g. What are the key takeaways?",
-        )
+    topo_slot = st.container()
+    _refresh_topo_24h(
+        topo_slot,
+        uploaded_files,
+        date_selection,
+        quart_selection,
+        enabled=not cibles_load_error,
+    )
 
-    if st.button("Generate Personalized Workforce Report", type="primary", use_container_width=True, disabled=uploaded_file is None):
+    if st.button("Connect to API", type="primary", use_container_width=True, disabled=uploaded_file is None):
         if len(date_selection) != 2:
             st.warning("Veuillez sélectionner une date de début ET une date de fin pour générer le rapport.")
             st.stop()
@@ -429,31 +586,15 @@ def main() -> None:
                         df_semaine, df_fin_semaine = load_cibles_reference()
                         quart_frames = {}
                         if quart_selection == ALL_QUARTS_LABEL:
-                            quart_reports = []
-                            for file in uploaded_files:
-                                file_name_upper = file.name.upper()
-                                if "JOUR" in file_name_upper:
-                                    file_quart = "JOUR"
-                                elif "SOIR" in file_name_upper:
-                                    file_quart = "SOIR"
-                                elif "NUIT" in file_name_upper:
-                                    file_quart = "NUIT"
-                                else:
-                                    st.warning(f"Fichier ignoré (nomenclature non reconnue) : {file.name}")
-                                    continue
-                                file_report = build_workforce_file_report(
-                                    file,
-                                    file_quart,
-                                    start_date,
-                                    end_date,
-                                    df_semaine,
-                                    df_fin_semaine,
-                                )
-                                if not file_report.empty:
-                                    quart_reports.append(file_report)
-                                    quart_frames.setdefault(file_quart, []).append(file_report)
+                            quart_reports, quart_frames = _collect_quart_reports(
+                                uploaded_files,
+                                start_date,
+                                end_date,
+                                df_semaine,
+                                df_fin_semaine,
+                                warn=True,
+                            )
                             df_final = finalize_all_quarts_report(quart_reports)
-                            quart_frames = {q: pd.concat(frames, ignore_index=True) for q, frames in quart_frames.items()}
                         else:
                             df_final = build_workforce_period_report(
                                 uploaded_file,
@@ -466,7 +607,6 @@ def main() -> None:
 
                         df_besoins = df_final[df_final["Besoins"] > 0].reset_index(drop=True)
                         df_surplus = df_final[df_final["Surplus"] > 0].reset_index(drop=True)
-                        excel_output = generate_summary_excel(df_besoins, df_surplus)
                         data_summary = {
                             "date_debut": str(start_date),
                             "date_fin": str(end_date),
@@ -475,16 +615,9 @@ def main() -> None:
                             "besoins": df_besoins.to_dict(orient="records"),
                             "surplus": df_surplus.to_dict(orient="records"),
                         }
-                        summary = query_gemini_analysis(data_summary, custom_question)
+                        summary = query_gemini_analysis(data_summary)
                     st.session_state["summary"] = summary
-                    st.session_state["workforce_xlsx"] = excel_output.getvalue()
-                    original_name = Path(getattr(uploaded_file, "name", "sparce_workforce")).stem
-                    st.session_state["summary_file_name"] = f"{original_name}_report.md"
-                    st.session_state["xlsx_file_name"] = f"{original_name}_summary.xlsx"
                     st.session_state.pop("summary_error", None)
-                    st.session_state["report_generated"] = True
-                    st.session_state["topo_24h_content"] = None
-                    st.session_state["quart_frames"] = quart_frames
                 except FileNotFoundError as exc:
                     st.session_state["summary_error"] = f"Dictionnaire de cibles introuvable: {exc}"
                 except (ValueError, KeyError) as exc:
@@ -499,20 +632,9 @@ def main() -> None:
 
                 try:
                     with st.spinner("Processing document..."):
-                        summary = run_pipeline(
-                            temp_path,
-                            user_prompt=custom_question if use_custom_prompt else None,
-                            max_output_tokens=300,
-                        )
+                        summary = run_pipeline(temp_path, max_output_tokens=300)
                     st.session_state["summary"] = summary
                     st.session_state.pop("summary_error", None)
-                    original_name = Path(getattr(uploaded_file, "name", "sparce_summary")).stem
-                    st.session_state["summary_file_name"] = (
-                        f"{original_name}_summary_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
-                    )
-                    st.session_state["report_generated"] = True
-                    st.session_state["topo_24h_content"] = None
-                    st.session_state["quart_frames"] = {}
                 except Exception as exc:  # pragma: no cover - UI-level fallback
                     st.session_state["summary_error"] = f"Processing failed: {exc}"
                 finally:
@@ -529,112 +651,6 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-        st.download_button(
-            "Download MD File",
-            data=st.session_state["summary"],
-            file_name=st.session_state.get("summary_file_name", "sparce_summary.md"),
-            mime="text/markdown",
-            key="download_summary",
-        )
-        if st.session_state.get("workforce_xlsx"):
-            st.download_button(
-                "Download Summary XLSX",
-                data=st.session_state["workforce_xlsx"],
-                file_name=st.session_state.get("xlsx_file_name", "workforce_summary.xlsx"),
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="download_workforce_xlsx",
-            )
-
-        if "topo_24h_content" not in st.session_state:
-            st.session_state["topo_24h_content"] = None
-
-        if st.session_state.get("report_generated"):
-            if st.session_state["topo_24h_content"] is None:
-                try:
-                    with st.spinner("Génération du Topo 24h en cours..."):
-                        quart_frames = st.session_state.get("quart_frames") or {}
-                        if quart_frames:
-                            sections_par_quart = []
-                            for quart in ("JOUR", "SOIR", "NUIT"):
-                                df_quart = quart_frames.get(quart)
-                                if df_quart is None:
-                                    continue
-                                df_quart = df_quart.copy()
-                                df_quart["_date"] = pd.to_datetime(df_quart["Date"])
-                                df_quart["_date_formatee"] = df_quart["_date"].dt.strftime(
-                                    "%d-%m-%Y"
-                                )
-                                df_quart = df_quart.sort_values("_date")
-                                sections_par_date = [f"# QUART DE {quart}"]
-                                for date_value, df_date in df_quart.groupby(
-                                    "_date_formatee", sort=False
-                                ):
-                                    ecarts = (
-                                        df_date.loc[
-                                            df_date["Écart"] != 0,
-                                            ["Département", "Catégorie", "Écart"],
-                                        ]
-                                        .groupby(
-                                            ["Département", "Catégorie"],
-                                            as_index=False,
-                                            sort=False,
-                                        )["Écart"]
-                                        .sum()
-                                    )
-                                    anomalies = []
-                                    for departement, df_departement in ecarts.groupby(
-                                        "Département", sort=False
-                                    ):
-                                        df_departement = df_departement.assign(
-                                            _ordre=df_departement["Catégorie"].map(
-                                                lambda categorie: (
-                                                    CATEGORY_ORDER.index(categorie)
-                                                    if categorie in CATEGORY_ORDER
-                                                    else len(CATEGORY_ORDER)
-                                                )
-                                            )
-                                        ).sort_values("_ordre")
-                                        total_ecart = int(df_departement["Écart"].sum())
-                                        details = ", ".join(
-                                            f"{row['Catégorie']}: {int(row['Écart'])}"
-                                            for _, row in df_departement.iterrows()
-                                        )
-                                        anomalies.append(
-                                            f"- **{departement}** : {total_ecart} "
-                                            f"(Détails : {details})"
-                                        )
-
-                                    date_section = f"### {date_value}"
-                                    if anomalies:
-                                        date_section += "\n" + "\n".join(anomalies)
-                                    sections_par_date.append(date_section)
-                                sections_par_quart.append("\n\n".join(sections_par_date))
-
-                            master_md = "\n\n".join([TOPO_24H_TITLE, *sections_par_quart])
-                            master_md += (
-                                "\n\n---\n"
-                                "- Valider s'il y a débordement sur les unités.\n"
-                                "- Valider s'il y a un service privé sur les étages.\n"
-                                "- Valider s'il y a des équipes volantes à placer."
-                            )
-                            st.session_state["topo_24h_content"] = master_md
-                            st.session_state["topo_24h_file_name"] = "Topo_24h_Global.md"
-                        else:
-                            st.session_state["topo_24h_content"] = generate_topo_24h(st.session_state["summary"])
-                            st.session_state["topo_24h_file_name"] = "Topo_RH_24h_Fleury.md"
-                except Exception as exc:
-                    st.session_state["topo_24h_content"] = None
-                    st.error(f"Topo 24h generation failed: {exc}")
-
-            if st.session_state.get("topo_24h_content"):
-                st.download_button(
-                    "Download Topo 24h",
-                    data=st.session_state["topo_24h_content"],
-                    file_name=st.session_state.get("topo_24h_file_name", "Topo_RH_24h_Fleury.md"),
-                    mime="text/markdown",
-                    key="download_topo_24h",
-                    use_container_width=True,
-                )
 
 
 if __name__ == "__main__":
